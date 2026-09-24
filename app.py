@@ -41,10 +41,10 @@ def init_db():
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor_id INTEGER REFERENCES users(id), action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS teams(id INTEGER PRIMARY KEY, name TEXT NOT NULL, area TEXT NOT NULL DEFAULT 'Gurgaon', active INTEGER NOT NULL DEFAULT 1);
         CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), car_id INTEGER NOT NULL REFERENCES cars(id), team_id INTEGER NOT NULL REFERENCES teams(id), membership_id INTEGER NOT NULL REFERENCES memberships(id), starts_at TEXT NOT NULL, service_minutes INTEGER NOT NULL, transit_minutes INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'confirmed', car_snapshot TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS blocks(id INTEGER PRIMARY KEY, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, label TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS blocks(id INTEGER PRIMARY KEY, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, label TEXT NOT NULL, team_id INTEGER REFERENCES teams(id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
-        defaults = {"area":"Gurgaon", "service_minutes":"60", "transit_minutes":"60", "open_time":"08:00", "close_time":"18:00", "open_days":"1,2,3,4,5,6", "notice_hours":"4", "advance_days":"30"}
+        block_columns = {row["name"] for row in db.execute("PRAGMA table_info(blocks)")}; db.execute("ALTER TABLE blocks ADD COLUMN team_id INTEGER REFERENCES teams(id)") if "team_id" not in block_columns else None; defaults = {"area":"Gurgaon", "service_minutes":"60", "transit_minutes":"60", "open_time":"08:00", "close_time":"18:00", "open_days":"1,2,3,4,5,6", "notice_hours":"4", "advance_days":"30"}
         for key, value in defaults.items(): db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key,value))
         db.execute("INSERT OR IGNORE INTO teams(id,name,area) VALUES(1,'Team A','Gurgaon')")
         if not db.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
@@ -180,8 +180,8 @@ class Handler(BaseHTTPRequestHandler):
                 op=datetime.combine(target,time(start_h,start_m)); close=datetime.combine(target,time(end_h,end_m)); cursor=op
                 while cursor+timedelta(minutes=service)<=close:
                     end=cursor+timedelta(minutes=service+transit); available=target>local_today() or cursor>=now
-                    available=available and not any(cursor < datetime.fromisoformat(b["ends_at"]) and end > datetime.fromisoformat(b["starts_at"]) for b in blocks)
-                    available=available and any(not any(cursor < datetime.fromisoformat(b["starts_at"])+timedelta(minutes=b["service_minutes"]+b["transit_minutes"]) and end > datetime.fromisoformat(b["starts_at"]) for b in bookings if b["team_id"]==t["id"]) for t in teams)
+                    available=available and not any(b["team_id"] is None and cursor < datetime.fromisoformat(b["ends_at"]) and end > datetime.fromisoformat(b["starts_at"]) for b in blocks)
+                    available=available and any(not any(cursor < datetime.fromisoformat(b["ends_at"]) and end > datetime.fromisoformat(b["starts_at"]) for b in blocks if b["team_id"]==t["id"]) and not any(cursor < datetime.fromisoformat(b["starts_at"])+timedelta(minutes=b["service_minutes"]+b["transit_minutes"]) and end > datetime.fromisoformat(b["starts_at"]) for b in bookings if b["team_id"]==t["id"]) for t in teams)
                     if available: slots.append(cursor.isoformat(timespec="minutes"))
                     cursor+=timedelta(minutes=30)
             self.send_json({"slots":slots,"service_minutes":service,"transit_minutes":transit}); return
@@ -264,11 +264,11 @@ class Handler(BaseHTTPRequestHandler):
                 if d.weekday() not in opening or starts<datetime.combine(d,time(oh,om)) or starts+timedelta(minutes=service)>close: raise APIError("This appointment is outside operating hours")
                 if starts<local_now()+timedelta(hours=int(settings["notice_hours"])) or d>local_today()+timedelta(days=int(settings["advance_days"])): raise APIError("This appointment is outside the booking window")
                 teams=db.execute("SELECT * FROM teams WHERE active=1 ORDER BY id").fetchall(); end=starts+timedelta(minutes=service+transit)
-                if db.execute("SELECT 1 FROM blocks WHERE starts_at < ? AND ends_at > ?",(end.isoformat(),starts.isoformat())).fetchone(): raise APIError("This time is blocked")
+                if db.execute("SELECT 1 FROM blocks WHERE team_id IS NULL AND starts_at < ? AND ends_at > ?",(end.isoformat(),starts.isoformat())).fetchone(): raise APIError("This time is blocked")
                 assigned=None
                 for team in teams:
                     clash=db.execute("SELECT 1 FROM bookings WHERE team_id=? AND status IN ('confirmed','completed') AND starts_at < ? AND datetime(starts_at, '+' || (service_minutes+transit_minutes) || ' minutes') > ? LIMIT 1",(team["id"],end.isoformat(),starts.isoformat())).fetchone()
-                    if not clash: assigned=team; break
+                    if not clash and not db.execute("SELECT 1 FROM blocks WHERE team_id=? AND starts_at < ? AND ends_at > ?",(team["id"],end.isoformat(),starts.isoformat())).fetchone(): assigned=team; break
                 if not assigned: raise APIError("That appointment was just taken. Choose another time")
                 snapshot=json.dumps({"registration":car["registration"],"make":car["make"],"model":car["model"],"color":car["color"],"vehicle_type":car["vehicle_type"]})
                 db.execute("INSERT INTO bookings(user_id,car_id,team_id,membership_id,starts_at,service_minutes,transit_minutes,car_snapshot) VALUES(?,?,?,?,?,?,?,?)",(user["id"],car_id,assigned["id"],member["id"],starts.isoformat(timespec="minutes"),service,transit,snapshot))
@@ -347,9 +347,9 @@ class Handler(BaseHTTPRequestHandler):
                 try: start=datetime.fromisoformat(data.get("starts_at")); end=datetime.fromisoformat(data.get("ends_at"))
                 except Exception: raise APIError("Choose a valid blocked period")
                 if end<=start: raise APIError("End must be after start")
-                label=str(data.get("label","Blocked")).strip() or "Blocked"
+                label=str(data.get("label","Blocked")).strip() or "Blocked"; raw_team_id=data.get("team_id"); team_id=int(raw_team_id) if raw_team_id not in (None, "") else None
                 with connect() as db:
-                    db.execute("INSERT INTO blocks(starts_at,ends_at,label) VALUES(?,?,?)",(start.isoformat(),end.isoformat(),label)); audit(db,user["id"],"period_blocked",{"starts_at":start.isoformat(),"ends_at":end.isoformat(),"label":label})
+                    (team_id is None or db.execute("SELECT 1 FROM teams WHERE id=? AND active=1",(team_id,)).fetchone()) or (_ for _ in ()).throw(APIError("Choose an active team")); db.execute("INSERT INTO blocks(starts_at,ends_at,label,team_id) VALUES(?,?,?,?)",(start.isoformat(),end.isoformat(),label,team_id)); audit(db,user["id"],"period_blocked",{"starts_at":start.isoformat(),"ends_at":end.isoformat(),"label":label,"team_id":team_id})
                 self.send_json({"ok":True},201); return
             if path=="/api/admin/booking":
                 bid=int(data.get("booking_id",0)); action=str(data.get("action",""))
