@@ -156,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as db:
                 cars=db.execute("SELECT * FROM cars WHERE user_id=? AND active=1 ORDER BY id DESC",(user["id"],)).fetchall()
                 memberships=db.execute("SELECT m.*,p.name plan_name,p.credits plan_credits FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=? ORDER BY m.id DESC",(user["id"],)).fetchall()
-                bookings=db.execute("SELECT b.*,c.registration,c.make,c.model,t.name team_name FROM bookings b JOIN cars c ON c.id=b.car_id JOIN teams t ON t.id=b.team_id WHERE b.user_id=? ORDER BY b.starts_at DESC",(user["id"],)).fetchall()
+                bookings=db.execute("SELECT b.*,c.registration,c.make,c.model,t.name team_name,CASE WHEN b.starts_at>=? THEN 1 ELSE 0 END customer_can_change FROM bookings b JOIN cars c ON c.id=b.car_id JOIN teams t ON t.id=b.team_id WHERE b.user_id=? ORDER BY b.starts_at DESC",((local_now()+timedelta(hours=4)).isoformat(),user["id"])).fetchall()
             self.send_json({"cars":[as_dict(x) for x in cars],"memberships":[as_dict(x) for x in memberships],"bookings":[as_dict(x) for x in bookings]}); return
         if path == "/api/admin":
             self.user(admin=True)
@@ -174,7 +174,14 @@ class Handler(BaseHTTPRequestHandler):
             try: target=date.fromisoformat(day)
             except Exception: raise APIError("Choose a valid date")
             if user["role"] != "admin" and target < local_today(): raise APIError("Choose a future date")
-            with connect() as db: settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; teams=db.execute("SELECT * FROM teams WHERE active=1").fetchall(); bookings=db.execute("SELECT * FROM bookings WHERE status IN ('confirmed','completed') AND starts_at LIKE ?",(day+"%",)).fetchall(); blocks=db.execute("SELECT * FROM blocks WHERE starts_at < ? AND ends_at > ?",(day+"T23:59:59",day+"T00:00:00")).fetchall()
+            exclude_id=0
+            try: requested_exclude=int(self.headers.get("X-Exclude-Booking-ID", "0"))
+            except ValueError: requested_exclude=0
+            with connect() as db:
+                if requested_exclude:
+                    owned=db.execute("SELECT id FROM bookings WHERE id=? AND status='confirmed' AND (user_id=? OR ?='admin')",(requested_exclude,user["id"],user["role"])).fetchone()
+                    if owned: exclude_id=requested_exclude
+                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; teams=db.execute("SELECT * FROM teams WHERE active=1").fetchall(); bookings=db.execute("SELECT * FROM bookings WHERE status IN ('confirmed','completed') AND starts_at LIKE ? AND id<>?",(day+"%",exclude_id)).fetchall(); blocks=db.execute("SELECT * FROM blocks WHERE starts_at < ? AND ends_at > ?",(day+"T23:59:59",day+"T00:00:00")).fetchall()
             slots=[]; open_days=set(map(int,settings["open_days"].split(","))); start_h,start_m=map(int,settings["open_time"].split(":")); end_h,end_m=map(int,settings["close_time"].split(":")); service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"]); now=local_now()+timedelta(hours=int(settings["notice_hours"])); maxday=local_today()+timedelta(days=int(settings["advance_days"]))
             if target.weekday() in open_days and local_today() <= target <= maxday:
                 op=datetime.combine(target,time(start_h,start_m)); close=datetime.combine(target,time(end_h,end_m)); cursor=op
@@ -274,6 +281,39 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("INSERT INTO bookings(user_id,car_id,team_id,membership_id,starts_at,service_minutes,transit_minutes,car_snapshot) VALUES(?,?,?,?,?,?,?,?)",(user["id"],car_id,assigned["id"],member["id"],starts.isoformat(timespec="minutes"),service,transit,snapshot))
                 db.execute("UPDATE memberships SET credits_remaining=credits_remaining-1 WHERE id=?",(member["id"],)); db.execute("INSERT INTO ledger(user_id,membership_id,delta,reason,actor_id) VALUES(?,?,?,?,?)",(user["id"],member["id"],-1,"Wash booking",user["id"]))
             self.send_json({"ok":True},201); return
+        if path == "/api/bookings/update":
+            try: bid=int(data.get("booking_id",0)); action=str(data.get("action",""))
+            except (TypeError,ValueError): raise APIError("Choose a valid booking")
+            with LOCK, connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row=db.execute("SELECT * FROM bookings WHERE id=? AND user_id=?",(bid,user["id"])).fetchone()
+                if not row or row["status"]!="confirmed": raise APIError("Confirmed booking not found",404)
+                if datetime.fromisoformat(row["starts_at"]) < local_now()+timedelta(hours=4): raise APIError("Bookings can only be changed at least 4 hours before the appointment")
+                if action=="cancel":
+                    db.execute("UPDATE bookings SET status='cancelled' WHERE id=? AND status='confirmed'",(bid,))
+                    db.execute("UPDATE memberships SET credits_remaining=credits_remaining+1 WHERE id=?",(row["membership_id"],))
+                    db.execute("INSERT INTO ledger(user_id,membership_id,delta,reason,actor_id) VALUES(?,?,?,?,?)",(user["id"],row["membership_id"],1,"Credit returned for customer-cancelled booking",user["id"]))
+                    audit(db,user["id"],"booking_cancelled_by_customer",{"booking_id":bid,"credit_returned":1})
+                    self.send_json({"ok":True}); return
+                if action!="reschedule": raise APIError("Unsupported booking action")
+                try: starts=datetime.fromisoformat(str(data.get("starts_at","")))
+                except (TypeError,ValueError): raise APIError("Choose a valid appointment time")
+                if starts==datetime.fromisoformat(row["starts_at"]): raise APIError("Choose a different appointment time")
+                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"])
+                d=starts.date(); opening=set(map(int,settings["open_days"].split(","))); oh,om=map(int,settings["open_time"].split(":")); ch,cm=map(int,settings["close_time"].split(":")); close=datetime.combine(d,time(ch,cm))
+                if d.weekday() not in opening or starts<datetime.combine(d,time(oh,om)) or starts+timedelta(minutes=service)>close: raise APIError("This appointment is outside operating hours")
+                if starts<local_now()+timedelta(hours=int(settings["notice_hours"])) or d>local_today()+timedelta(days=int(settings["advance_days"])): raise APIError("This appointment is outside the booking window")
+                end=starts+timedelta(minutes=service+transit)
+                if db.execute("SELECT 1 FROM blocks WHERE team_id IS NULL AND starts_at < ? AND ends_at > ?",(end.isoformat(),starts.isoformat())).fetchone(): raise APIError("This time is blocked")
+                teams=db.execute("SELECT * FROM teams WHERE active=1 ORDER BY id").fetchall(); assigned=None
+                for team in teams:
+                    if db.execute("SELECT 1 FROM blocks WHERE team_id=? AND starts_at < ? AND ends_at > ?",(team["id"],end.isoformat(),starts.isoformat())).fetchone(): continue
+                    clash=db.execute("SELECT 1 FROM bookings WHERE team_id=? AND id<>? AND status IN ('confirmed','completed') AND starts_at < ? AND datetime(starts_at, '+' || (service_minutes+transit_minutes) || ' minutes') > ? LIMIT 1",(team["id"],bid,end.isoformat(),starts.isoformat())).fetchone()
+                    if not clash: assigned=team; break
+                if not assigned: raise APIError("That appointment was just taken. Choose another time")
+                db.execute("UPDATE bookings SET starts_at=?,team_id=?,service_minutes=?,transit_minutes=? WHERE id=?",(starts.isoformat(timespec="minutes"),assigned["id"],service,transit,bid))
+                audit(db,user["id"],"booking_rescheduled_by_customer",{"booking_id":bid,"starts_at":starts.isoformat(timespec="minutes"),"team_id":assigned["id"]})
+            self.send_json({"ok":True}); return
         if path == "/api/admin/plans":
             user=self.user(admin=True); name=str(data.get("name","")).strip(); credits=int(data.get("credits",0)); price=int(data.get("price_rupees",0)); days=int(data.get("validity_days",0))
             if not name or not 1<=credits<=100 or not 0<=price<=1000000 or not 1<=days<=3650: raise APIError("Enter a name, 1–100 washes, a valid rupee price, and 1–3650 validity days")
@@ -353,12 +393,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok":True},201); return
             if path=="/api/admin/booking":
                 bid=int(data.get("booking_id",0)); action=str(data.get("action",""))
-                with connect() as db:
+                with LOCK, connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     row=db.execute("SELECT * FROM bookings WHERE id=?",(bid,)).fetchone()
                     if not row: raise APIError("Booking not found",404)
                     if action=="cancel" and row["status"]=="confirmed":
                         db.execute("UPDATE bookings SET status='cancelled' WHERE id=?",(bid,)); db.execute("UPDATE memberships SET credits_remaining=credits_remaining+1 WHERE id=?",(row["membership_id"],)); db.execute("INSERT INTO ledger(user_id,membership_id,delta,reason,actor_id) VALUES(?,?,?,?,?)",(row["user_id"],row["membership_id"],1,"Credit returned for cancelled booking",user["id"]))
                         audit(db,user["id"],"booking_cancelled",{"booking_id":bid,"credit_returned":1})
+                    elif action=="reschedule" and row["status"]=="confirmed":
+                        try: starts=datetime.fromisoformat(str(data.get("starts_at","")))
+                        except (TypeError,ValueError): raise APIError("Choose a valid appointment time")
+                        if starts==datetime.fromisoformat(row["starts_at"]): raise APIError("Choose a different appointment time")
+                        settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"])
+                        d=starts.date(); opening=set(map(int,settings["open_days"].split(","))); oh,om=map(int,settings["open_time"].split(":")); ch,cm=map(int,settings["close_time"].split(":")); close=datetime.combine(d,time(ch,cm))
+                        if d.weekday() not in opening or starts<datetime.combine(d,time(oh,om)) or starts+timedelta(minutes=service)>close: raise APIError("This appointment is outside operating hours")
+                        if starts<local_now()+timedelta(hours=int(settings["notice_hours"])) or d>local_today()+timedelta(days=int(settings["advance_days"])): raise APIError("This appointment is outside the booking window")
+                        end=starts+timedelta(minutes=service+transit)
+                        if db.execute("SELECT 1 FROM blocks WHERE team_id IS NULL AND starts_at < ? AND ends_at > ?",(end.isoformat(),starts.isoformat())).fetchone(): raise APIError("This time is blocked")
+                        teams=db.execute("SELECT * FROM teams WHERE active=1 ORDER BY id").fetchall(); assigned=None
+                        for team in teams:
+                            if db.execute("SELECT 1 FROM blocks WHERE team_id=? AND starts_at < ? AND ends_at > ?",(team["id"],end.isoformat(),starts.isoformat())).fetchone(): continue
+                            clash=db.execute("SELECT 1 FROM bookings WHERE team_id=? AND id<>? AND status IN ('confirmed','completed') AND starts_at < ? AND datetime(starts_at, '+' || (service_minutes+transit_minutes) || ' minutes') > ? LIMIT 1",(team["id"],bid,end.isoformat(),starts.isoformat())).fetchone()
+                            if not clash: assigned=team; break
+                        if not assigned: raise APIError("That appointment was just taken. Choose another time")
+                        db.execute("UPDATE bookings SET starts_at=?,team_id=?,service_minutes=?,transit_minutes=? WHERE id=?",(starts.isoformat(timespec="minutes"),assigned["id"],service,transit,bid))
+                        audit(db,user["id"],"booking_rescheduled_by_admin",{"booking_id":bid,"starts_at":starts.isoformat(timespec="minutes"),"team_id":assigned["id"]})
                     elif action=="complete":
                         db.execute("UPDATE bookings SET status='completed' WHERE id=?",(bid,)); audit(db,user["id"],"booking_completed",{"booking_id":bid})
                     elif action=="team":
