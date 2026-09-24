@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: carsthetix
+    runtime: python
+    plan: 0.5c-512mb
+    buildCommand: python -m compileall -q app.py
+    startCommand: python app.py
+    healthCheckPath: /api/me
+    disk:
+      name: carsthetix-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: CARSTHETIX_HOST
+        value: 0.0.0.0
+      - key: CARSTHETIX_DB
+        value: /var/data/carsthetix.sqlite3
+      - key: CARSTHETIX_SECURE_COOKIES
+        value: "true"
+      - key: CARSTHETIX_ADMIN_EMAIL
+        sync: false
+      - key: CARSTHETIX_ADMIN_PASSWORD
+        sync: false
