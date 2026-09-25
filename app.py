@@ -40,7 +40,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, phone TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'customer', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cars(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), registration TEXT NOT NULL, make TEXT NOT NULL, model TEXT NOT NULL, color TEXT NOT NULL DEFAULT '', vehicle_type TEXT NOT NULL DEFAULT 'Sedan', notes TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, registration));
-        CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', credits INTEGER NOT NULL, price_paise INTEGER NOT NULL, validity_days INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', service_type TEXT NOT NULL DEFAULT 'Car Wash', credits INTEGER NOT NULL, price_paise INTEGER NOT NULL, validity_days INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
         CREATE TABLE IF NOT EXISTS memberships(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), plan_id INTEGER NOT NULL REFERENCES plans(id), status TEXT NOT NULL, credits_remaining INTEGER NOT NULL, starts_on TEXT, expires_on TEXT, payment_method TEXT NOT NULL DEFAULT 'UPI', payment_reference TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), membership_id INTEGER REFERENCES memberships(id), delta INTEGER NOT NULL, reason TEXT NOT NULL, actor_id INTEGER REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor_id INTEGER REFERENCES users(id), action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -53,6 +53,9 @@ def init_db():
         car_columns = {row["name"] for row in db.execute("PRAGMA table_info(cars)")}
         if "address" not in car_columns:
             db.execute("ALTER TABLE cars ADD COLUMN address TEXT NOT NULL DEFAULT ''")
+        plan_columns = {row["name"] for row in db.execute("PRAGMA table_info(plans)")}
+        if "service_type" not in plan_columns:
+            db.execute("ALTER TABLE plans ADD COLUMN service_type TEXT NOT NULL DEFAULT 'Car Wash'")
         block_columns = {row["name"] for row in db.execute("PRAGMA table_info(blocks)")}; db.execute("ALTER TABLE blocks ADD COLUMN team_id INTEGER REFERENCES teams(id)") if "team_id" not in block_columns else None; defaults = {"area":"Gurgaon", "service_minutes":"60", "transit_minutes":"60", "open_time":"08:00", "close_time":"18:00", "open_days":"1,2,3,4,5,6", "notice_hours":"4", "advance_days":"30"}
         for key, value in defaults.items(): db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key,value))
         db.execute("INSERT OR IGNORE INTO teams(id,name,area) VALUES(1,'Team A','Gurgaon')")
@@ -229,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"user":{k:user[k] for k in ("id","name","email","phone","role")}}); return
         if path == "/api/plans":
             with connect() as db:
-                rows=db.execute("SELECT id,name,description,credits,price_paise,validity_days FROM plans WHERE active=1 ORDER BY price_paise").fetchall()
+                rows=db.execute("SELECT id,name,description,service_type,credits,price_paise,validity_days FROM plans WHERE active=1 ORDER BY price_paise").fetchall()
                 settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}
             self.send_json({"plans":[as_dict(r) for r in rows],"settings":settings}); return
         user=self.user()
@@ -237,13 +240,13 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as db:
                 profile=db.execute("SELECT id,name,email,phone,status,created_at FROM users WHERE id=?",(user["id"],)).fetchone()
                 cars=db.execute("SELECT id,registration,make,model,color,vehicle_type,notes,address,active,created_at FROM cars WHERE user_id=?",(user["id"],)).fetchall()
-                memberships=db.execute("SELECT m.id,m.status,m.credits_remaining,m.starts_on,m.expires_on,m.payment_method,m.created_at,p.name plan_name,p.credits plan_credits,p.price_paise FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=?",(user["id"],)).fetchall()
+                memberships=db.execute("SELECT m.id,m.status,m.credits_remaining,m.starts_on,m.expires_on,m.payment_method,m.created_at,p.name plan_name,p.service_type,p.credits plan_credits,p.price_paise FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=?",(user["id"],)).fetchall()
                 bookings=db.execute("SELECT id,starts_at,status,service_minutes,transit_minutes,car_snapshot,created_at FROM bookings WHERE user_id=? ORDER BY starts_at DESC",(user["id"],)).fetchall()
             self.send_json({"profile":as_dict(profile),"cars":[as_dict(x) for x in cars],"memberships":[as_dict(x) for x in memberships],"bookings":[as_dict(x) for x in bookings]}); return
         if path == "/api/customer":
             with connect() as db:
                 cars=db.execute("SELECT * FROM cars WHERE user_id=? AND active=1 ORDER BY id DESC",(user["id"],)).fetchall()
-                memberships=db.execute("SELECT m.*,p.name plan_name,p.credits plan_credits FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=? ORDER BY m.id DESC",(user["id"],)).fetchall()
+                memberships=db.execute("SELECT m.*,p.name plan_name,p.service_type,p.credits plan_credits FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=? ORDER BY m.id DESC",(user["id"],)).fetchall()
                 bookings=db.execute("SELECT b.*,c.registration,c.make,c.model,t.name team_name,CASE WHEN b.starts_at>=? THEN 1 ELSE 0 END customer_can_change FROM bookings b JOIN cars c ON c.id=b.car_id JOIN teams t ON t.id=b.team_id WHERE b.user_id=? ORDER BY b.starts_at DESC",((local_now()+timedelta(hours=4)).isoformat(),user["id"])).fetchall()
             self.send_json({"cars":[as_dict(x) for x in cars],"memberships":[as_dict(x) for x in memberships],"bookings":[as_dict(x) for x in bookings]}); return
         if path == "/api/admin":
@@ -251,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as db:
                 customers=db.execute("SELECT id,name,email,phone,status,created_at FROM users WHERE role='customer' ORDER BY id DESC").fetchall()
                 plans=db.execute("SELECT * FROM plans ORDER BY id DESC").fetchall()
-                memberships=db.execute("SELECT m.*,u.name customer_name,u.email,p.name plan_name,p.credits plan_credits FROM memberships m JOIN users u ON u.id=m.user_id JOIN plans p ON p.id=m.plan_id ORDER BY m.id DESC").fetchall()
+                memberships=db.execute("SELECT m.*,u.name customer_name,u.email,p.name plan_name,p.service_type,p.credits plan_credits FROM memberships m JOIN users u ON u.id=m.user_id JOIN plans p ON p.id=m.plan_id ORDER BY m.id DESC").fetchall()
                 bookings=db.execute("SELECT b.*,u.name customer_name,u.phone,c.registration,c.make,c.model,c.address service_address,t.name team_name FROM bookings b JOIN users u ON u.id=b.user_id JOIN cars c ON c.id=b.car_id JOIN teams t ON t.id=b.team_id ORDER BY b.starts_at DESC").fetchall()
                 teams=db.execute("SELECT * FROM teams ORDER BY id").fetchall(); blocks=db.execute("SELECT * FROM blocks ORDER BY starts_at").fetchall()
                 settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; ledger=db.execute("SELECT l.*,u.name customer_name FROM ledger l JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 12").fetchall()
@@ -263,14 +266,19 @@ class Handler(BaseHTTPRequestHandler):
             except Exception: raise APIError("Choose a valid date")
             if user["role"] != "admin" and target < local_today(): raise APIError("Choose a future date")
             exclude_id=0
+            slot_service = slot_transit = None
             try: requested_exclude=int(self.headers.get("X-Exclude-Booking-ID", "0"))
             except ValueError: requested_exclude=0
             with connect() as db:
                 if requested_exclude:
-                    owned=db.execute("SELECT id FROM bookings WHERE id=? AND status='confirmed' AND (user_id=? OR ?='admin')",(requested_exclude,user["id"],user["role"])).fetchone()
-                    if owned: exclude_id=requested_exclude
-                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; teams=db.execute("SELECT * FROM teams WHERE active=1").fetchall(); bookings=db.execute("SELECT * FROM bookings WHERE status IN ('confirmed','completed') AND starts_at LIKE ? AND id<>?",(day+"%",exclude_id)).fetchall(); blocks=db.execute("SELECT * FROM blocks WHERE starts_at < ? AND ends_at > ?",(day+"T23:59:59",day+"T00:00:00")).fetchall()
-            slots=[]; open_days=set(map(int,settings["open_days"].split(","))); start_h,start_m=map(int,settings["open_time"].split(":")); end_h,end_m=map(int,settings["close_time"].split(":")); service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"]); now=local_now()+timedelta(hours=int(settings["notice_hours"])); maxday=local_today()+timedelta(days=int(settings["advance_days"]))
+                    owned=db.execute("SELECT id,service_minutes,transit_minutes FROM bookings WHERE id=? AND status='confirmed' AND (user_id=? OR ?='admin')",(requested_exclude,user["id"],user["role"])).fetchone()
+                    if owned: exclude_id=requested_exclude; slot_service=int(owned["service_minutes"]); slot_transit=int(owned["transit_minutes"])
+                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}
+                if slot_service is None and user["role"] != "admin":
+                    member=db.execute("SELECT p.service_type FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=? AND m.status='active' AND m.credits_remaining>0 AND m.expires_on>=? ORDER BY m.expires_on,m.id LIMIT 1",(user["id"],local_today().isoformat())).fetchone()
+                    if member: slot_service=180 if member["service_type"]=="Car Detailing" else 60
+                teams=db.execute("SELECT * FROM teams WHERE active=1").fetchall(); bookings=db.execute("SELECT * FROM bookings WHERE status IN ('confirmed','completed') AND starts_at LIKE ? AND id<>?",(day+"%",exclude_id)).fetchall(); blocks=db.execute("SELECT * FROM blocks WHERE starts_at < ? AND ends_at > ?",(day+"T23:59:59",day+"T00:00:00")).fetchall()
+            slots=[]; open_days=set(map(int,settings["open_days"].split(","))); start_h,start_m=map(int,settings["open_time"].split(":")); end_h,end_m=map(int,settings["close_time"].split(":")); service=slot_service or int(settings["service_minutes"]); transit=slot_transit or int(settings["transit_minutes"]); now=local_now()+timedelta(hours=int(settings["notice_hours"])); maxday=local_today()+timedelta(days=int(settings["advance_days"]))
             if target.weekday() in open_days and local_today() <= target <= maxday:
                 op=datetime.combine(target,time(start_h,start_m)); close=datetime.combine(target,time(end_h,end_m)); cursor=op
                 while cursor+timedelta(minutes=service)<=close:
@@ -353,12 +361,13 @@ class Handler(BaseHTTPRequestHandler):
             except Exception: raise APIError("Choose a valid car and appointment")
             with LOCK, connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"])
+                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; transit=int(settings["transit_minutes"])
                 car=db.execute("SELECT * FROM cars WHERE id=? AND user_id=? AND active=1",(car_id,user["id"])).fetchone()
                 if not car: raise APIError("Choose one of your active cars")
                 if not car["address"].strip(): raise APIError("Add a wash address to this car before booking")
-                member=db.execute("SELECT * FROM memberships WHERE user_id=? AND status='active' AND credits_remaining>0 AND expires_on>=? ORDER BY expires_on LIMIT 1",(user["id"],local_today().isoformat())).fetchone()
+                member=db.execute("SELECT m.*,p.service_type FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=? AND m.status='active' AND m.credits_remaining>0 AND m.expires_on>=? ORDER BY m.expires_on,m.id LIMIT 1",(user["id"],local_today().isoformat())).fetchone()
                 if not member: raise APIError("You need an active membership with available credits")
+                service=180 if member["service_type"]=="Car Detailing" else 60
                 d=starts.date(); opening=set(map(int,settings["open_days"].split(","))); oh,om=map(int,settings["open_time"].split(":")); ch,cm=map(int,settings["close_time"].split(":")); close=datetime.combine(d,time(ch,cm))
                 if d.weekday() not in opening or starts<datetime.combine(d,time(oh,om)) or starts+timedelta(minutes=service)>close: raise APIError("This appointment is outside operating hours")
                 if starts<local_now()+timedelta(hours=int(settings["notice_hours"])) or d>local_today()+timedelta(days=int(settings["advance_days"])): raise APIError("This appointment is outside the booking window")
@@ -394,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
                 try: starts=datetime.fromisoformat(str(data.get("starts_at","")))
                 except (TypeError,ValueError): raise APIError("Choose a valid appointment time")
                 if starts==datetime.fromisoformat(row["starts_at"]): raise APIError("Choose a different appointment time")
-                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"])
+                settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(row["service_minutes"]); transit=int(row["transit_minutes"])
                 d=starts.date(); opening=set(map(int,settings["open_days"].split(","))); oh,om=map(int,settings["open_time"].split(":")); ch,cm=map(int,settings["close_time"].split(":")); close=datetime.combine(d,time(ch,cm))
                 if d.weekday() not in opening or starts<datetime.combine(d,time(oh,om)) or starts+timedelta(minutes=service)>close: raise APIError("This appointment is outside operating hours")
                 if starts<local_now()+timedelta(hours=int(settings["notice_hours"])) or d>local_today()+timedelta(days=int(settings["advance_days"])): raise APIError("This appointment is outside the booking window")
@@ -411,11 +420,11 @@ class Handler(BaseHTTPRequestHandler):
                 queue_booking_email(db, bid, "rescheduled", row["starts_at"])
             self.send_json({"ok":True}); return
         if path == "/api/admin/plans":
-            user=self.user(admin=True); name=str(data.get("name","")).strip(); credits=int(data.get("credits",0)); price=int(data.get("price_rupees",0)); days=int(data.get("validity_days",0))
-            if not name or not 1<=credits<=100 or not 0<=price<=1000000 or not 1<=days<=3650: raise APIError("Enter a name, 1–100 washes, a valid rupee price, and 1–3650 validity days")
+            user=self.user(admin=True); name=str(data.get("name","")).strip(); service_type=str(data.get("service_type","Car Wash")).strip(); credits=int(data.get("credits",0)); price=int(data.get("price_rupees",0)); days=int(data.get("validity_days",0))
+            if not name or service_type not in ("Car Wash","Car Detailing") or not 1<=credits<=100 or not 0<=price<=1000000 or not 1<=days<=3650: raise APIError("Choose Car Wash or Car Detailing and enter valid plan details")
             with connect() as db:
-                db.execute("INSERT INTO plans(name,description,credits,price_paise,validity_days) VALUES(?,?,?,?,?)",(name,str(data.get("description","")).strip(),credits,price*100,days))
-                audit(db,user["id"],"membership_plan_created",{"name":name,"credits":credits,"price_rupees":price,"validity_days":days})
+                db.execute("INSERT INTO plans(name,description,service_type,credits,price_paise,validity_days) VALUES(?,?,?,?,?,?)",(name,str(data.get("description","")).strip(),service_type,credits,price*100,days))
+                audit(db,user["id"],"membership_plan_created",{"name":name,"service_type":service_type,"credits":credits,"price_rupees":price,"validity_days":days})
             self.send_json({"ok":True},201); return
         if path.startswith("/api/admin/"):
             user=self.user(admin=True)
@@ -501,7 +510,7 @@ class Handler(BaseHTTPRequestHandler):
                         try: starts=datetime.fromisoformat(str(data.get("starts_at","")))
                         except (TypeError,ValueError): raise APIError("Choose a valid appointment time")
                         if starts==datetime.fromisoformat(row["starts_at"]): raise APIError("Choose a different appointment time")
-                        settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"])
+                        settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(row["service_minutes"]); transit=int(row["transit_minutes"])
                         d=starts.date(); opening=set(map(int,settings["open_days"].split(","))); oh,om=map(int,settings["open_time"].split(":")); ch,cm=map(int,settings["close_time"].split(":")); close=datetime.combine(d,time(ch,cm))
                         if d.weekday() not in opening or starts<datetime.combine(d,time(oh,om)) or starts+timedelta(minutes=service)>close: raise APIError("This appointment is outside operating hours")
                         if starts<local_now()+timedelta(hours=int(settings["notice_hours"])) or d>local_today()+timedelta(days=int(settings["advance_days"])): raise APIError("This appointment is outside the booking window")
