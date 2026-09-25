@@ -25,6 +25,7 @@ COOKIE_SECURE = os.environ.get("CARSTHETIX_SECURE_COOKIES", "").lower() in ("1",
 LOCK = threading.Lock()
 EMAIL_LOCK = threading.Lock()
 SERVICE_TZ = ZoneInfo("Asia/Kolkata")
+DEFAULT_SERVICE_MINUTES = 60
 
 
 def connect():
@@ -56,8 +57,9 @@ def init_db():
         plan_columns = {row["name"] for row in db.execute("PRAGMA table_info(plans)")}
         if "service_type" not in plan_columns:
             db.execute("ALTER TABLE plans ADD COLUMN service_type TEXT NOT NULL DEFAULT 'Car Wash'")
-        block_columns = {row["name"] for row in db.execute("PRAGMA table_info(blocks)")}; db.execute("ALTER TABLE blocks ADD COLUMN team_id INTEGER REFERENCES teams(id)") if "team_id" not in block_columns else None; defaults = {"area":"Gurgaon", "service_minutes":"60", "transit_minutes":"60", "open_time":"08:00", "close_time":"18:00", "open_days":"1,2,3,4,5,6", "notice_hours":"4", "advance_days":"30"}
+        block_columns = {row["name"] for row in db.execute("PRAGMA table_info(blocks)")}; db.execute("ALTER TABLE blocks ADD COLUMN team_id INTEGER REFERENCES teams(id)") if "team_id" not in block_columns else None; defaults = {"area":"Gurgaon", "transit_minutes":"60", "open_time":"08:00", "close_time":"18:00", "open_days":"1,2,3,4,5,6", "notice_hours":"4", "advance_days":"30"}
         for key, value in defaults.items(): db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key,value))
+        db.execute("DELETE FROM settings WHERE key='service_minutes'")
         db.execute("INSERT OR IGNORE INTO teams(id,name,area) VALUES(1,'Team A','Gurgaon')")
         if not db.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
             password = os.environ.get("CARSTHETIX_ADMIN_PASSWORD") or secrets.token_urlsafe(14)
@@ -278,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
                     member=db.execute("SELECT p.service_type FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=? AND m.status='active' AND m.credits_remaining>0 AND m.expires_on>=? ORDER BY m.expires_on,m.id LIMIT 1",(user["id"],local_today().isoformat())).fetchone()
                     if member: slot_service=180 if member["service_type"]=="Car Detailing" else 60
                 teams=db.execute("SELECT * FROM teams WHERE active=1").fetchall(); bookings=db.execute("SELECT * FROM bookings WHERE status IN ('confirmed','completed') AND starts_at LIKE ? AND id<>?",(day+"%",exclude_id)).fetchall(); blocks=db.execute("SELECT * FROM blocks WHERE starts_at < ? AND ends_at > ?",(day+"T23:59:59",day+"T00:00:00")).fetchall()
-            slots=[]; open_days=set(map(int,settings["open_days"].split(","))); start_h,start_m=map(int,settings["open_time"].split(":")); end_h,end_m=map(int,settings["close_time"].split(":")); service=slot_service or int(settings["service_minutes"]); transit=slot_transit or int(settings["transit_minutes"]); now=local_now()+timedelta(hours=int(settings["notice_hours"])); maxday=local_today()+timedelta(days=int(settings["advance_days"]))
+            slots=[]; open_days=set(map(int,settings["open_days"].split(","))); start_h,start_m=map(int,settings["open_time"].split(":")); end_h,end_m=map(int,settings["close_time"].split(":")); service=slot_service or DEFAULT_SERVICE_MINUTES; transit=slot_transit or int(settings["transit_minutes"]); now=local_now()+timedelta(hours=int(settings["notice_hours"])); maxday=local_today()+timedelta(days=int(settings["advance_days"]))
             if target.weekday() in open_days and local_today() <= target <= maxday:
                 op=datetime.combine(target,time(start_h,start_m)); close=datetime.combine(target,time(end_h,end_m)); cursor=op
                 while cursor+timedelta(minutes=service)<=close:
@@ -451,19 +453,25 @@ class Handler(BaseHTTPRequestHandler):
                     audit(db,user["id"],"credits_adjusted",{"membership_id":mid,"delta":delta,"reason":reason})
                 self.send_json({"ok":True}); return
             if path=="/api/admin/settings":
-                values=data.get("settings",{}); allowed={"area","service_minutes","transit_minutes","open_time","close_time","open_days","notice_hours","advance_days"}
-                with connect() as db: merged={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}
+                values=data.get("settings",{}); allowed={"area","transit_minutes","open_time","close_time","open_days","notice_hours","advance_days"}
+                with connect() as db: current_settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}
+                merged=dict(current_settings)
                 merged.update({k:str(v) for k,v in values.items() if k in allowed})
                 try:
                     opening=time.fromisoformat(merged["open_time"]); closing=time.fromisoformat(merged["close_time"])
                     days={int(x) for x in merged["open_days"].split(",")}
-                    service=int(merged["service_minutes"]); transit=int(merged["transit_minutes"]); notice=int(merged["notice_hours"]); advance=int(merged["advance_days"])
-                    if not merged["area"].strip() or closing<=opening or not days or any(d<0 or d>6 for d in days) or not 15<=service<=720 or not 0<=transit<=480 or not 0<=notice<=168 or not 1<=advance<=365: raise ValueError()
+                    transit=int(merged["transit_minutes"]); notice=int(merged["notice_hours"]); advance=int(merged["advance_days"])
+                    if not merged["area"].strip() or closing<=opening or not days or any(d<0 or d>6 for d in days) or not 0<=transit<=480 or not 0<=notice<=168 or not 1<=advance<=365: raise ValueError()
                 except Exception: raise APIError("Check the service area, hours, operating days, and booking limits")
+                transit_changed=merged["transit_minutes"] != current_settings.get("transit_minutes")
                 with connect() as db:
                     for k,v in values.items():
                         if k in allowed: db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,str(v)))
-                    audit(db,user["id"],"operating_settings_updated",{k:v for k,v in values.items() if k in allowed})
+                    updated_bookings=0
+                    if transit_changed:
+                        cursor=db.execute("UPDATE bookings SET transit_minutes=? WHERE status='confirmed' AND starts_at>=?",(transit,local_now().isoformat(timespec="minutes")))
+                        updated_bookings=cursor.rowcount
+                    audit(db,user["id"],"operating_settings_updated",{**{k:v for k,v in values.items() if k in allowed},"upcoming_bookings_transit_updated":updated_bookings})
                 self.send_json({"ok":True}); return
             if path=="/api/admin/teams":
                 name=str(data.get("name","")).strip(); area=str(data.get("area","")).strip()
