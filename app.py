@@ -6,6 +6,10 @@ import os
 import secrets
 import sqlite3
 import threading
+import time as system_time
+import html
+import urllib.error
+import urllib.request
 from datetime import date, datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +23,7 @@ HOST = os.environ.get("CARSTHETIX_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
 COOKIE_SECURE = os.environ.get("CARSTHETIX_SECURE_COOKIES", "").lower() in ("1", "true", "yes")
 LOCK = threading.Lock()
+EMAIL_LOCK = threading.Lock()
 SERVICE_TZ = ZoneInfo("Asia/Kolkata")
 
 
@@ -34,7 +39,7 @@ def init_db():
         db.executescript("""
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, phone TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'customer', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS cars(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), registration TEXT NOT NULL, make TEXT NOT NULL, model TEXT NOT NULL, color TEXT NOT NULL DEFAULT '', vehicle_type TEXT NOT NULL DEFAULT 'Sedan', notes TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, registration));
+        CREATE TABLE IF NOT EXISTS cars(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), registration TEXT NOT NULL, make TEXT NOT NULL, model TEXT NOT NULL, color TEXT NOT NULL DEFAULT '', vehicle_type TEXT NOT NULL DEFAULT 'Sedan', notes TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, registration));
         CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', credits INTEGER NOT NULL, price_paise INTEGER NOT NULL, validity_days INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
         CREATE TABLE IF NOT EXISTS memberships(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), plan_id INTEGER NOT NULL REFERENCES plans(id), status TEXT NOT NULL, credits_remaining INTEGER NOT NULL, starts_on TEXT, expires_on TEXT, payment_method TEXT NOT NULL DEFAULT 'UPI', payment_reference TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), membership_id INTEGER REFERENCES memberships(id), delta INTEGER NOT NULL, reason TEXT NOT NULL, actor_id INTEGER REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -43,7 +48,11 @@ def init_db():
         CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), car_id INTEGER NOT NULL REFERENCES cars(id), team_id INTEGER NOT NULL REFERENCES teams(id), membership_id INTEGER NOT NULL REFERENCES memberships(id), starts_at TEXT NOT NULL, service_minutes INTEGER NOT NULL, transit_minutes INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'confirmed', car_snapshot TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS blocks(id INTEGER PRIMARY KEY, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, label TEXT NOT NULL, team_id INTEGER REFERENCES teams(id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS email_outbox(id INTEGER PRIMARY KEY, recipient TEXT NOT NULL, subject TEXT NOT NULL, html_body TEXT NOT NULL, text_body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_at TEXT, last_error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         """)
+        car_columns = {row["name"] for row in db.execute("PRAGMA table_info(cars)")}
+        if "address" not in car_columns:
+            db.execute("ALTER TABLE cars ADD COLUMN address TEXT NOT NULL DEFAULT ''")
         block_columns = {row["name"] for row in db.execute("PRAGMA table_info(blocks)")}; db.execute("ALTER TABLE blocks ADD COLUMN team_id INTEGER REFERENCES teams(id)") if "team_id" not in block_columns else None; defaults = {"area":"Gurgaon", "service_minutes":"60", "transit_minutes":"60", "open_time":"08:00", "close_time":"18:00", "open_days":"1,2,3,4,5,6", "notice_hours":"4", "advance_days":"30"}
         for key, value in defaults.items(): db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key,value))
         db.execute("INSERT OR IGNORE INTO teams(id,name,area) VALUES(1,'Team A','Gurgaon')")
@@ -78,6 +87,85 @@ def local_today(): return local_now().date()
 
 def audit(db, actor_id, action, detail):
     db.execute("INSERT INTO audit(actor_id,action,detail) VALUES(?,?,?)", (actor_id, action, json.dumps(detail, ensure_ascii=False)))
+
+
+def booking_email_content(event, customer_name, car_label, starts_at, old_starts_at=None):
+    new_date = datetime.fromisoformat(starts_at).strftime("%A, %d %B %Y at %I:%M %p")
+    old_date = datetime.fromisoformat(old_starts_at).strftime("%A, %d %B %Y at %I:%M %p") if old_starts_at else ""
+    name = customer_name.strip() or "Carsthetix member"
+    if event == "confirmed":
+        subject = "A date with destiny (and a very clean car) — confirmed"
+        headline = "Your wash appointment is confirmed."
+        paragraphs = [
+            "By order of the wash-worthy universe, your Carsthetix appointment is confirmed. This is no mere calendar entry; it is a formal summit between your car and a brighter tomorrow.",
+            f"We have reserved <strong>{html.escape(car_label)}</strong> for <strong>{html.escape(new_date)}</strong>.",
+            "Your wash credit is reserved, the schedule is set, and your car may begin practising its post-wash gleam.",
+        ]
+        text_lines = ["By order of the wash-worthy universe, your Carsthetix appointment is confirmed. This is no mere calendar entry; it is a formal summit between your car and a brighter tomorrow.", f"Car: {car_label}", f"When: {new_date}", "Your wash credit is reserved. Your car may begin practising its post-wash gleam."]
+    elif event == "rescheduled":
+        subject = "A plot twist for your wash: your booking has moved"
+        headline = "Your appointment has a new time."
+        paragraphs = [
+            "Even the grandest schedules occasionally require a tasteful plot twist. Your Carsthetix wash has been rescheduled.",
+            f"<strong>{html.escape(car_label)}</strong><br>Previously: {html.escape(old_date)}<br>Now: <strong>{html.escape(new_date)}</strong>",
+            "The old time has been released; your wash credit remains reserved. We look forward to the grand reveal.",
+        ]
+        text_lines = ["Even the grandest schedules occasionally require a tasteful plot twist. Your Carsthetix wash has been rescheduled.", f"Car: {car_label}", f"Previously: {old_date}", f"New time: {new_date}", "Your wash credit remains reserved. We look forward to the grand reveal."]
+    else:
+        subject = "The curtain falls on this wash booking — cancelled"
+        headline = "Your appointment has been cancelled."
+        paragraphs = [
+            "With all due ceremony and absolutely no hard feelings, your Carsthetix wash appointment has been cancelled.",
+            f"The appointment for <strong>{html.escape(car_label)}</strong> on <strong>{html.escape(new_date)}</strong> has been released.",
+            "Your wash credit has been returned to your membership. Your car may resume its dignified wait for a future spa day.",
+        ]
+        text_lines = ["With all due ceremony and absolutely no hard feelings, your Carsthetix wash appointment has been cancelled.", f"Car: {car_label}", f"Appointment released: {new_date}", "Your wash credit has been returned to your membership. Your car may resume its dignified wait for a future spa day."]
+    html_body = "<!doctype html><html><body style=\"margin:0;background:#f5f5f5;color:#252525;font-family:Arial,sans-serif\"><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"padding:32px 12px\"><tr><td align=\"center\"><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"max-width:600px;background:#fff;border:1px solid #e6e6e6;border-radius:16px;overflow:hidden\"><tr><td style=\"padding:22px 28px;background:#F3BD4E;font-size:18px;font-weight:bold\">✳ carsthetix</td></tr><tr><td style=\"padding:30px 28px\"><p style=\"color:#737373;font-size:11px;letter-spacing:1.5px;text-transform:uppercase\">CAR CARE, ON YOUR SCHEDULE</p><h1 style=\"font-size:25px;line-height:1.25;margin:0 0 20px\">" + headline + "</h1><p>Dear " + html.escape(name) + ",</p>" + "".join("<p style=\"line-height:1.7\">" + p + "</p>" for p in paragraphs) + "<p style=\"margin-top:28px\">With immaculate regards,<br><strong>The Carsthetix team</strong></p></td></tr></table></td></tr></table></body></html>"
+    text_body = f"Dear {name},\n\n" + "\n\n".join(text_lines) + "\n\nWith immaculate regards,\nThe Carsthetix team"
+    return subject, html_body, text_body
+
+
+def queue_booking_email(db, booking_id, event, old_starts_at=None):
+    if not os.environ.get("RESEND_API_KEY", "").strip() or not os.environ.get("CARSTHETIX_FROM_EMAIL", "").strip():
+        return
+    booking = db.execute("SELECT b.starts_at,u.name,u.email,c.registration,c.make,c.model FROM bookings b JOIN users u ON u.id=b.user_id JOIN cars c ON c.id=b.car_id WHERE b.id=?", (booking_id,)).fetchone()
+    if not booking or not booking["email"]:
+        return
+    car_label = " ".join(part for part in (booking["registration"], booking["make"], booking["model"]) if part)
+    subject, html_body, text_body = booking_email_content(event, booking["name"], car_label, booking["starts_at"], old_starts_at)
+    db.execute("INSERT INTO email_outbox(recipient,subject,html_body,text_body) VALUES(?,?,?,?)", (booking["email"], subject, html_body, text_body))
+
+
+def deliver_one_booking_email():
+    api_key = os.environ.get("RESEND_API_KEY", "").strip()
+    from_email = os.environ.get("CARSTHETIX_FROM_EMAIL", "").strip()
+    if not api_key or not from_email or not EMAIL_LOCK.acquire(blocking=False):
+        return
+    try:
+        with connect() as db:
+            row = db.execute("SELECT * FROM email_outbox WHERE status='pending' AND next_attempt_at<=? ORDER BY id LIMIT 1", (datetime.utcnow().isoformat(),)).fetchone()
+            if not row:
+                return
+            message = json.dumps({"from": from_email, "to": [row["recipient"]], "subject": row["subject"], "html": row["html_body"], "text": row["text_body"]}).encode()
+            request = urllib.request.Request("https://api.resend.com/emails", data=message, headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json", "Idempotency-Key": "carsthetix-booking-email/" + str(row["id"])}, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=12) as response:
+                    if not 200 <= response.status < 300:
+                        raise urllib.error.HTTPError(request.full_url, response.status, "Email API request failed", response.headers, None)
+                db.execute("UPDATE email_outbox SET status='sent',sent_at=?,last_error=NULL WHERE id=?", (datetime.utcnow().isoformat(), row["id"]))
+            except Exception as exc:
+                attempts = int(row["attempts"]) + 1
+                delay = min(3600, 30 * (2 ** min(attempts - 1, 7)))
+                db.execute("UPDATE email_outbox SET attempts=?,next_attempt_at=?,last_error=? WHERE id=?", (attempts, (datetime.utcnow() + timedelta(seconds=delay)).isoformat(), type(exc).__name__, row["id"]))
+                print("Booking email delivery deferred after", type(exc).__name__)
+    finally:
+        EMAIL_LOCK.release()
+
+
+def email_delivery_loop():
+    while True:
+        deliver_one_booking_email()
+        system_time.sleep(5)
 
 
 class APIError(Exception):
@@ -148,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/export":
             with connect() as db:
                 profile=db.execute("SELECT id,name,email,phone,status,created_at FROM users WHERE id=?",(user["id"],)).fetchone()
-                cars=db.execute("SELECT id,registration,make,model,color,vehicle_type,notes,active,created_at FROM cars WHERE user_id=?",(user["id"],)).fetchall()
+                cars=db.execute("SELECT id,registration,make,model,color,vehicle_type,notes,address,active,created_at FROM cars WHERE user_id=?",(user["id"],)).fetchall()
                 memberships=db.execute("SELECT m.id,m.status,m.credits_remaining,m.starts_on,m.expires_on,m.payment_method,m.created_at,p.name plan_name,p.credits plan_credits,p.price_paise FROM memberships m JOIN plans p ON p.id=m.plan_id WHERE m.user_id=?",(user["id"],)).fetchall()
                 bookings=db.execute("SELECT id,starts_at,status,service_minutes,transit_minutes,car_snapshot,created_at FROM bookings WHERE user_id=? ORDER BY starts_at DESC",(user["id"],)).fetchall()
             self.send_json({"profile":as_dict(profile),"cars":[as_dict(x) for x in cars],"memberships":[as_dict(x) for x in memberships],"bookings":[as_dict(x) for x in bookings]}); return
@@ -164,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
                 customers=db.execute("SELECT id,name,email,phone,status,created_at FROM users WHERE role='customer' ORDER BY id DESC").fetchall()
                 plans=db.execute("SELECT * FROM plans ORDER BY id DESC").fetchall()
                 memberships=db.execute("SELECT m.*,u.name customer_name,u.email,p.name plan_name,p.credits plan_credits FROM memberships m JOIN users u ON u.id=m.user_id JOIN plans p ON p.id=m.plan_id ORDER BY m.id DESC").fetchall()
-                bookings=db.execute("SELECT b.*,u.name customer_name,u.phone,c.registration,c.make,c.model,t.name team_name FROM bookings b JOIN users u ON u.id=b.user_id JOIN cars c ON c.id=b.car_id JOIN teams t ON t.id=b.team_id ORDER BY b.starts_at DESC").fetchall()
+                bookings=db.execute("SELECT b.*,u.name customer_name,u.phone,c.registration,c.make,c.model,c.address service_address,t.name team_name FROM bookings b JOIN users u ON u.id=b.user_id JOIN cars c ON c.id=b.car_id JOIN teams t ON t.id=b.team_id ORDER BY b.starts_at DESC").fetchall()
                 teams=db.execute("SELECT * FROM teams ORDER BY id").fetchall(); blocks=db.execute("SELECT * FROM blocks ORDER BY starts_at").fetchall()
                 settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; ledger=db.execute("SELECT l.*,u.name customer_name FROM ledger l JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 12").fetchall()
                 events=db.execute("SELECT a.*,u.name actor_name FROM audit a LEFT JOIN users u ON u.id=a.actor_id ORDER BY a.id DESC LIMIT 100").fetchall()
@@ -216,9 +304,11 @@ class Handler(BaseHTTPRequestHandler):
         user=self.user()
         if path == "/api/cars":
             registration="".join(str(data.get("registration","")).upper().split())
+            address=str(data.get("address","")).strip()
             if len(registration)<5 or len(registration)>15: raise APIError("Enter a valid registration number")
+            if not address or len(address)>300: raise APIError("Enter a service address of 1–300 characters")
             with connect() as db:
-                try: db.execute("INSERT INTO cars(user_id,registration,make,model,color,vehicle_type,notes) VALUES(?,?,?,?,?,?,?)",(user["id"],registration,str(data.get("make","")).strip(),str(data.get("model","")).strip(),str(data.get("color","")).strip(),str(data.get("vehicle_type","Sedan")),str(data.get("notes","")).strip()))
+                try: db.execute("INSERT INTO cars(user_id,registration,make,model,color,vehicle_type,notes,address) VALUES(?,?,?,?,?,?,?,?)",(user["id"],registration,str(data.get("make","")).strip(),str(data.get("model","")).strip(),str(data.get("color","")).strip(),str(data.get("vehicle_type","Sedan")),str(data.get("notes","")).strip(),address))
                 except sqlite3.IntegrityError: raise APIError("That registration is already on your account")
             self.send_json({"ok":True},201); return
         if path == "/api/cars/update":
@@ -230,9 +320,10 @@ class Handler(BaseHTTPRequestHandler):
                     if db.execute("SELECT 1 FROM bookings WHERE car_id=? AND status='confirmed' AND starts_at>? LIMIT 1",(car_id,local_now().isoformat())).fetchone(): raise APIError("This car has an upcoming wash. Cancel it before removing the car.")
                     db.execute("UPDATE cars SET active=0 WHERE id=?",(car_id,))
                 else:
-                    registration="".join(str(data.get("registration"," ")).upper().split()); make=str(data.get("make","")).strip(); model=str(data.get("model","")).strip()
+                    registration="".join(str(data.get("registration"," ")).upper().split()); make=str(data.get("make","")).strip(); model=str(data.get("model","")).strip(); address=str(data.get("address","")).strip()
                     if len(registration)<5 or len(registration)>15 or not make or not model: raise APIError("Enter a valid registration, make and model")
-                    try: db.execute("UPDATE cars SET registration=?,make=?,model=?,color=?,vehicle_type=?,notes=? WHERE id=?",(registration,make,model,str(data.get("color","")).strip(),str(data.get("vehicle_type","Sedan")),str(data.get("notes","")).strip(),car_id))
+                    if not address or len(address)>300: raise APIError("Enter a service address of 1–300 characters")
+                    try: db.execute("UPDATE cars SET registration=?,make=?,model=?,color=?,vehicle_type=?,notes=?,address=? WHERE id=?",(registration,make,model,str(data.get("color","")).strip(),str(data.get("vehicle_type","Sedan")),str(data.get("notes","")).strip(),address,car_id))
                     except sqlite3.IntegrityError: raise APIError("That registration is already on your account")
             self.send_json({"ok":True}); return
         if path == "/api/password":
@@ -265,6 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                 settings={r["key"]:r["value"] for r in db.execute("SELECT * FROM settings")}; service=int(settings["service_minutes"]); transit=int(settings["transit_minutes"])
                 car=db.execute("SELECT * FROM cars WHERE id=? AND user_id=? AND active=1",(car_id,user["id"])).fetchone()
                 if not car: raise APIError("Choose one of your active cars")
+                if not car["address"].strip(): raise APIError("Add a wash address to this car before booking")
                 member=db.execute("SELECT * FROM memberships WHERE user_id=? AND status='active' AND credits_remaining>0 AND expires_on>=? ORDER BY expires_on LIMIT 1",(user["id"],local_today().isoformat())).fetchone()
                 if not member: raise APIError("You need an active membership with available credits")
                 d=starts.date(); opening=set(map(int,settings["open_days"].split(","))); oh,om=map(int,settings["open_time"].split(":")); ch,cm=map(int,settings["close_time"].split(":")); close=datetime.combine(d,time(ch,cm))
@@ -277,9 +369,11 @@ class Handler(BaseHTTPRequestHandler):
                     clash=db.execute("SELECT 1 FROM bookings WHERE team_id=? AND status IN ('confirmed','completed') AND starts_at < ? AND datetime(starts_at, '+' || (service_minutes+transit_minutes) || ' minutes') > ? LIMIT 1",(team["id"],end.isoformat(),starts.isoformat())).fetchone()
                     if not clash and not db.execute("SELECT 1 FROM blocks WHERE team_id=? AND starts_at < ? AND ends_at > ?",(team["id"],end.isoformat(),starts.isoformat())).fetchone(): assigned=team; break
                 if not assigned: raise APIError("That appointment was just taken. Choose another time")
-                snapshot=json.dumps({"registration":car["registration"],"make":car["make"],"model":car["model"],"color":car["color"],"vehicle_type":car["vehicle_type"]})
+                snapshot=json.dumps({"registration":car["registration"],"make":car["make"],"model":car["model"],"color":car["color"],"vehicle_type":car["vehicle_type"],"address":car["address"]})
                 db.execute("INSERT INTO bookings(user_id,car_id,team_id,membership_id,starts_at,service_minutes,transit_minutes,car_snapshot) VALUES(?,?,?,?,?,?,?,?)",(user["id"],car_id,assigned["id"],member["id"],starts.isoformat(timespec="minutes"),service,transit,snapshot))
+                booking_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
                 db.execute("UPDATE memberships SET credits_remaining=credits_remaining-1 WHERE id=?",(member["id"],)); db.execute("INSERT INTO ledger(user_id,membership_id,delta,reason,actor_id) VALUES(?,?,?,?,?)",(user["id"],member["id"],-1,"Wash booking",user["id"]))
+                queue_booking_email(db, booking_id, "confirmed")
             self.send_json({"ok":True},201); return
         if path == "/api/bookings/update":
             try: bid=int(data.get("booking_id",0)); action=str(data.get("action",""))
@@ -294,6 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("UPDATE memberships SET credits_remaining=credits_remaining+1 WHERE id=?",(row["membership_id"],))
                     db.execute("INSERT INTO ledger(user_id,membership_id,delta,reason,actor_id) VALUES(?,?,?,?,?)",(user["id"],row["membership_id"],1,"Credit returned for customer-cancelled booking",user["id"]))
                     audit(db,user["id"],"booking_cancelled_by_customer",{"booking_id":bid,"credit_returned":1})
+                    queue_booking_email(db, bid, "cancelled")
                     self.send_json({"ok":True}); return
                 if action!="reschedule": raise APIError("Unsupported booking action")
                 try: starts=datetime.fromisoformat(str(data.get("starts_at","")))
@@ -313,6 +408,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not assigned: raise APIError("That appointment was just taken. Choose another time")
                 db.execute("UPDATE bookings SET starts_at=?,team_id=?,service_minutes=?,transit_minutes=? WHERE id=?",(starts.isoformat(timespec="minutes"),assigned["id"],service,transit,bid))
                 audit(db,user["id"],"booking_rescheduled_by_customer",{"booking_id":bid,"starts_at":starts.isoformat(timespec="minutes"),"team_id":assigned["id"]})
+                queue_booking_email(db, bid, "rescheduled", row["starts_at"])
             self.send_json({"ok":True}); return
         if path == "/api/admin/plans":
             user=self.user(admin=True); name=str(data.get("name","")).strip(); credits=int(data.get("credits",0)); price=int(data.get("price_rupees",0)); days=int(data.get("validity_days",0))
@@ -400,6 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                     if action=="cancel" and row["status"]=="confirmed":
                         db.execute("UPDATE bookings SET status='cancelled' WHERE id=?",(bid,)); db.execute("UPDATE memberships SET credits_remaining=credits_remaining+1 WHERE id=?",(row["membership_id"],)); db.execute("INSERT INTO ledger(user_id,membership_id,delta,reason,actor_id) VALUES(?,?,?,?,?)",(row["user_id"],row["membership_id"],1,"Credit returned for cancelled booking",user["id"]))
                         audit(db,user["id"],"booking_cancelled",{"booking_id":bid,"credit_returned":1})
+                        queue_booking_email(db, bid, "cancelled")
                     elif action=="reschedule" and row["status"]=="confirmed":
                         try: starts=datetime.fromisoformat(str(data.get("starts_at","")))
                         except (TypeError,ValueError): raise APIError("Choose a valid appointment time")
@@ -418,6 +515,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not assigned: raise APIError("That appointment was just taken. Choose another time")
                         db.execute("UPDATE bookings SET starts_at=?,team_id=?,service_minutes=?,transit_minutes=? WHERE id=?",(starts.isoformat(timespec="minutes"),assigned["id"],service,transit,bid))
                         audit(db,user["id"],"booking_rescheduled_by_admin",{"booking_id":bid,"starts_at":starts.isoformat(timespec="minutes"),"team_id":assigned["id"]})
+                        queue_booking_email(db, bid, "rescheduled", row["starts_at"])
                     elif action=="complete":
                         db.execute("UPDATE bookings SET status='completed' WHERE id=?",(bid,)); audit(db,user["id"],"booking_completed",{"booking_id":bid})
                     elif action=="team":
@@ -444,5 +542,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init_db()
+    threading.Thread(target=email_delivery_loop, name="booking-email-outbox", daemon=True).start()
     print("Carsthetix running at http://%s:%s" % (HOST,PORT))
     ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
