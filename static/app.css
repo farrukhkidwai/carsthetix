@@ -4,3 +4,14 @@
 @media(max-width:700px){.shell{display:block}.sidebar{position:fixed;z-index:4;left:0;right:0;bottom:0;top:auto;width:auto;height:auto;padding:7px 7px calc(7px + env(safe-area-inset-bottom));display:block;border-radius:16px 16px 0 0;box-shadow:0 -8px 30px #25252516}.brand,.side-label,.side-bottom{display:none}.nav{display:flex;justify-content:space-around;gap:0}.nav button{display:grid;justify-items:center;gap:3px;padding:6px 8px;font-size:9px;flex:1;text-align:center}.nav .icon{font-size:17px}.main{padding:0 16px 100px}.topbar{height:60px}.location,.topright>.avatar{display:none}.mobile-logout{display:inline-flex}.content{padding-top:24px}.heading{align-items:flex-start}.heading h1{font-size:25px}.heading p{font-size:11px;line-height:1.45}.heading>.button{font-size:10px;padding:10px 12px}.hero{padding:23px 20px;border-radius:15px}.hero h2{font-size:19px}.hero p{font-size:10px}.hero-metric{padding:0 0 0 10px}.hero-metric strong{font-size:31px}.stats{gap:8px}.stat{padding:13px 11px}.stat-label{font-size:9px;gap:4px}.stat-icon{width:23px;height:23px;font-size:12px}.stat-value{font-size:21px}.stat-note{font-size:9px}.page-grid{grid-template-columns:1fr}.panel{padding:16px}.auth-wrap{display:block}.auth-art{min-height:270px;padding:24px}.auth-tagline{margin:35px 0 0}.auth-tagline h1{font-size:29px;max-width:320px}.auth-note{display:none}.auth-form{padding:32px 0}.form-grid{grid-template-columns:1fr}.wide{grid-column:auto}.calendar{grid-template-columns:repeat(2,1fr)}}
 
 .brand-mark svg{width:20px;height:20px;display:block}.nav .icon{display:inline-grid;place-items:center;line-height:1}.nav .icon svg{width:18px;height:18px;display:block}
+
+@media(max-width:700px){
+  .auth-art{min-height:0;padding:58px 24px 28px;gap:22px;background:#F3BD4E}
+  .auth-art:after{content:none}
+  .auth-art .brand{margin:0;padding:0}
+  .auth-back{top:13px;left:24px}
+  .auth-tagline{margin:0}
+  .auth-tagline h1{font-size:32px;max-width:320px;margin-bottom:10px}
+  .auth-tagline p{font-size:13px;line-height:1.55;margin-bottom:0}
+  .auth-form{width:100%;padding:30px 24px 42px}
+}
