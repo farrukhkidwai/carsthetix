@@ -15,3 +15,10 @@
   .auth-tagline p{font-size:13px;line-height:1.55;margin-bottom:0}
   .auth-form{width:100%;padding:30px 24px 42px}
 }
+
+.phone-entry{display:flex;align-items:center;width:100%;overflow:hidden;border:1px solid #E6E6E6;border-radius:9px;background:#fff}
+.phone-entry:focus-within{border-color:#F3BD4E;box-shadow:0 0 0 3px #F3BD4E55}
+.phone-prefix{align-self:stretch;display:flex;align-items:center;padding:0 13px;border-right:1px solid #E6E6E6;background:#F5F5F5;color:#252525;font-weight:700;font-size:12px;user-select:none;pointer-events:none}
+.field .phone-entry input{flex:1;min-width:0;width:auto;border:0;border-radius:0;box-shadow:none;outline:none}
+.field .phone-entry input:focus{border:0;box-shadow:none}
+.phone-help{color:#737373;font-size:10px}

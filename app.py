@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -294,8 +295,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_post(self, path, data):
         if path == "/api/register":
-            name=str(data.get("name","")).strip(); email=str(data.get("email","")).strip().lower(); phone=str(data.get("phone","")).strip(); password=str(data.get("password",""))
-            if not name or "@" not in email or len(phone)<6 or len(password)<10: raise APIError("Enter your name, a valid email, phone, and a password of at least 10 characters")
+            name=str(data.get("name","")).strip(); email=str(data.get("email","")).strip().lower(); phone_digits="".join(ch for ch in str(data.get("phone", "")) if ch.isdigit()); password=str(data.get("password",""))
+            if len(phone_digits)==12 and phone_digits.startswith("91"): phone_digits=phone_digits[2:]
+            if not name or "@" not in email or not re.fullmatch(r"[6-9]\d{9}",phone_digits) or len(password)<10: raise APIError("Enter your name, a valid email, a 10-digit Indian mobile number, and a password of at least 10 characters")
+            phone="+91"+phone_digits
             try:
                 with connect() as db: cur=db.execute("INSERT INTO users(name,email,phone,password_hash) VALUES(?,?,?,?)",(name,email,phone,hash_password(password))); uid=cur.lastrowid
             except sqlite3.IntegrityError: raise APIError("An account with that email already exists")
